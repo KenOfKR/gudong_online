@@ -19375,17 +19375,20 @@ window.addMockPlayersAndStart = addMockPlayersAndStart;
           `;
         }
 
-        let playerButtons = '';
+        // 依本輪已完成的操作紀錄分組；只改小幫手技能頁的呈現，不改查驗規則。
+        const inspectedPlayerIds = new Set(G.inspectedPlayerIds || []);
+        let frontPlayerButtons = '';
+        let backPlayerButtons = '';
         otherPlayers.forEach(p => {
-          const pc = COLOR_PALETTE.find(x => x.id === p.colorId);
+          const pc = COLOR_PALETTE.find(x => x.id === p.colorId) || COLOR_PALETTE[0];
           const alreadyInspectedCamp = G.fangZhenHistory[p.id];
           const isSelected = G.fangZhenSelectedTargetId === p.id;
           const cannotSelectThis = isLocked || !!alreadyInspectedCamp;
 
-          playerButtons += `
+          const buttonHtml = `
             <button type="button" onclick="fangZhenSelectPlayer(${p.id})" ${cannotSelectThis ? 'disabled' : ''} class="p-3 rounded-xl border bg-neutral-900 transition flex flex-col justify-center items-center text-center relative ${
-              alreadyInspectedCamp 
-                ? 'border-neutral-800 opacity-40 cursor-not-allowed pointer-events-none' 
+              alreadyInspectedCamp
+                ? 'border-neutral-800 opacity-40 cursor-not-allowed pointer-events-none'
                 : (isSelected ? 'ring-2 ring-amber-400 border-amber-400' : 'border-neutral-700 hover:border-amber-500')
             } ${isLocked ? 'cursor-not-allowed opacity-50' : ''}">
               <div class="flex items-center justify-between w-full">
@@ -19395,13 +19398,28 @@ window.addMockPlayersAndStart = addMockPlayersAndStart;
               ${alreadyInspectedCamp ? `<span class="text-[10px] font-black mt-1 ${alreadyInspectedCamp.includes('許願') ? 'text-blue-400' : 'text-red-500'}">已驗：${alreadyInspectedCamp}</span>` : ''}
             </button>
           `;
+          if (inspectedPlayerIds.has(p.id)) {
+            frontPlayerButtons += buttonHtml;
+          } else {
+            backPlayerButtons += buttonHtml;
+          }
         });
+        const emptyPlayerGroup = '<div class="text-[11px] text-neutral-500 py-1">（無）</div>';
+        const frontPlayerListHtml = frontPlayerButtons || emptyPlayerGroup;
+        const backPlayerListHtml = backPlayerButtons || emptyPlayerGroup;
 
         container.innerHTML = `
           <div class="p-4 bg-neutral-950 border border-neutral-800 rounded-xl space-y-3">
             <div class="text-xs text-neutral-300 font-bold">【方震技能】請查驗一名未驗過之玩家陣營（強制查驗）：</div>
             ${historyBlockHtml}
-            <div class="grid grid-cols-2 gap-2">${playerButtons}</div>
+            <div>
+              <div class="text-[11px] font-bold text-neutral-400 mb-1">◀ 順序在前的玩家：</div>
+              <div class="grid grid-cols-2 gap-2">${frontPlayerListHtml}</div>
+            </div>
+            <div>
+              <div class="text-[11px] font-bold text-neutral-400 mb-1">▶ 順序在後的玩家：</div>
+              <div class="grid grid-cols-2 gap-2">${backPlayerListHtml}</div>
+            </div>
             <div class="${!isLocked ? '' : 'hidden'} text-center pt-1">
               <button type="button" onclick="fangZhenConfirmCheck()" ${G.fangZhenSelectedTargetId ? '' : 'disabled'} class="w-full py-2.5 bg-amber-600 hover:bg-amber-500 text-neutral-950 font-black text-xs rounded-xl shadow-md disabled:opacity-40 disabled:cursor-not-allowed">
                 確認查驗該玩家陣營 ➔
