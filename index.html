@@ -1667,10 +1667,14 @@ service cloud.firestore {
         allow read: if request.auth != null && (
           resource.data.authUid == request.auth.uid ||
           // 真人斷線超過 90 秒由電腦託管時，接手者的 UID 會被寫入 botClaimAuthUid，才可讀取被託管者的本局角色。
-          get(/databases/$(database)/documents/GudongOnlineGame/$(roomId)).data.get('botClaimAuthUid', {}).get(playerId, '') == request.auth.uid
+          get(/databases/$(database)/documents/GudongOnlineGame/$(roomId)).data.get('botClaimAuthUid', {}).get(playerId, '') == request.auth.uid ||
+          // 角色歷史文件 _roleHistory（開局發牌的加權依據）：只在「等待開局」時開放給已登入玩家（此時上一局角色已公開）；
+          // 開局後它含有本局角色，且文件內不寫 authUid，所以牌局進行中沒有人讀得到。
+          (playerId == '_roleHistory' && get(/databases/$(database)/documents/GudongOnlineGame/$(roomId)).data.status == 'waiting')
         );
         allow create, update: if request.auth != null && (
-          request.resource.data.authUid == request.auth.uid ||
+          // _roleHistory 只能由發牌協調者在開局交易中寫入
+          (playerId != '_roleHistory' && request.resource.data.authUid == request.auth.uid) ||
           getAfter(/databases/$(database)/documents/GudongOnlineGame/$(roomId)).data.hostAuthUid == request.auth.uid
         );
       }
@@ -7797,10 +7801,14 @@ service cloud.firestore {
         allow read: if request.auth != null && (
           resource.data.authUid == request.auth.uid ||
           // 真人斷線超過 90 秒由電腦託管時，接手者的 UID 會被寫入 botClaimAuthUid，才可讀取被託管者的本局角色。
-          get(/databases/$(database)/documents/GudongOnlineGame/$(roomId)).data.get('botClaimAuthUid', {}).get(playerId, '') == request.auth.uid
+          get(/databases/$(database)/documents/GudongOnlineGame/$(roomId)).data.get('botClaimAuthUid', {}).get(playerId, '') == request.auth.uid ||
+          // 角色歷史文件 _roleHistory（開局發牌的加權依據）：只在「等待開局」時開放給已登入玩家（此時上一局角色已公開）；
+          // 開局後它含有本局角色，且文件內不寫 authUid，所以牌局進行中沒有人讀得到。
+          (playerId == '_roleHistory' && get(/databases/$(database)/documents/GudongOnlineGame/$(roomId)).data.status == 'waiting')
         );
         allow create, update: if request.auth != null && (
-          request.resource.data.authUid == request.auth.uid ||
+          // _roleHistory 只能由發牌協調者在開局交易中寫入
+          (playerId != '_roleHistory' && request.resource.data.authUid == request.auth.uid) ||
           getAfter(/databases/$(database)/documents/GudongOnlineGame/$(roomId)).data.hostAuthUid == request.auth.uid
         );
       }
@@ -11116,6 +11124,15 @@ async function kickOnlinePlayer(targetId, event) {
  const docRef = db.doc(ONLINE_ROOM_DOC);  
   
  try {  
+ // 角色歷史（私有文件 private/_roleHistory，只由本開局交易寫入）。讀不到就當作沒有歷史＝純隨機，不影響開局。
+ let roleHistoryForDeal = {};
+ try {
+ const histSnap = await db.doc(`${ONLINE_ROOM_DOC}/private/_roleHistory`).get();
+ const histData = histSnap && histSnap.exists ? histSnap.data() : null;
+ if (histData && histData.history && typeof histData.history === 'object') roleHistoryForDeal = histData.history;
+ } catch (histErr) {
+ console.warn('[角色歷史] 無法讀取，本局退回純隨機：', histErr && histErr.code ? histErr.code : histErr);
+ }
  await db.runTransaction(async (transaction) => {  
  const snap = await transaction.get(docRef);  
  if (!snap.exists) return;  
@@ -11210,17 +11227,13 @@ async function kickOnlinePlayer(targetId, event) {
    }  
  });  
   
- // 8 種角色嚴格洗牌 (Fisher-Yates 演算法，100% 隨機且絕對不重複)  
+ // 8 種角色：歷史軟加權發牌 (GudongRoleDealer.assignRoles；亂數來源 getSecureRandomInt，一人一角色、必定 5 好 3 壞)
  const ALL_8_ROLES = ['許願', '方震', '黃煙煙', '木戶加奈', '姬雲浮', '老朝奉', '藥不然', '鄭國渠'];  
- const shuffledRoles = [...ALL_8_ROLES];  
- for (let i = shuffledRoles.length - 1; i > 0; i--) {  
- const j = Math.floor(Math.random() * (i + 1));  
- [shuffledRoles[i], shuffledRoles[j]] = [shuffledRoles[j], shuffledRoles[i]];  
- }  
+ const roleAssignment = dealRolesWithHistory(players, roleHistoryForDeal, ALL_8_ROLES);
   
- // 隨機分派角色，保證不重複且絕無玩家無角色  
+ // 依發牌結果分派角色（一人一個，保證不重複且絕無玩家無角色）
  players.forEach((p, idx) => {  
- p.role = shuffledRoles[idx];
+ p.role = roleAssignment[p.id];
  p.lastSeenAt = Number(p.lastSeenAt || 0) || now;
  if (!p.deviceToken && p.id === myOnlinePlayerId) p.deviceToken = getDeviceSecretKey(currentOnlineRoomCode, myOnlinePlayerName || p.name);
  p.roleConfirmed = p.id.startsWith('mock_p_') ? true : false;  
@@ -11269,6 +11282,12 @@ async function kickOnlinePlayer(targetId, event) {
        assignedAt: now
      });
    });
+    // 角色歷史：本局結果寫入私有文件（文件內不放 authUid；開局後只有「等待開局」時才讀得到；寫入僅限本交易的協調者）
+    transaction.set(db.doc(`${ONLINE_ROOM_DOC}/private/_roleHistory`), {
+      history: GudongRoleDealer.appendRoleHistory(roleHistoryForDeal, roleAssignment, gudongIsEvilRole),
+      sessionIndex: data.sessionIndex || 1,
+      updatedAt: now
+    });
  } catch(pErr) {
    console.warn('[v2.4.0] 私有角色寫入記錄:', pErr);
  }
@@ -18361,17 +18380,16 @@ window.addMockPlayersAndStart = addMockPlayersAndStart;
       }
 
       // ============================================================
-      // 賭場級密碼學硬體真隨機雙向分發 (Casino-Grade CSPRNG Dual-Shuffle)
-      // 1. 嚴禁任何保底排除法：每局獨立發牌，防止玩家利用「上一局角色」進行場外推導
-      // 2. 角色列表 7 輪雙向拒絕採樣洗牌 ＋ 玩家席次 7 輪雙向拒絕採樣洗牌
-      // 3. 雙向對沖獨立匹配，各席次抽中各角色機率嚴格 12.500000%
+      // 歷史軟加權發牌 (GudongRoleDealer.assignRoles)：亂數來源仍是 getSecureRandomInt（CSPRNG）
+      // 1. 只輕微降低「連續壞人／連續同角色」的機率，所有權重 > 0，沒有任何硬性排除
+      // 2. 每個角色仍恰好一人一個（8 人必定 5 好 3 壞）；第一局沒有歷史時等同純隨機
+      // 3. 歷史只存在本機狀態 G.roleHistory（隨 saveState 存檔），不寫入任何公開文件
       // ============================================================
-      const shuffledRoles = cryptoShuffle(roleList, 7);
-      const playerSeatIndices = cryptoShuffle(G.players.map((_, i) => i), 7);
+      const roleAssignment = dealRolesWithHistory(G.players, G.roleHistory, roleList);
+      G.roleHistory = GudongRoleDealer.appendRoleHistory(G.roleHistory, roleAssignment, gudongIsEvilRole);
 
-      G.players.forEach((p, originalIdx) => {
-        const assignedRoleIdx = playerSeatIndices.indexOf(originalIdx);
-        p.role = shuffledRoles[assignedRoleIdx];
+      G.players.forEach((p) => {
+        p.role = roleAssignment[p.id];
         p.isAmbushed = false;
         p.isPermanentlyAmbushed = false;
         p.pendingAmbush = false;
@@ -18385,7 +18403,7 @@ window.addMockPlayersAndStart = addMockPlayersAndStart;
         }
       });
 
-      console.info('%c🎲 本局角色已透過 7 輪密碼學硬體真隨機雙向匹配發放完畢 (無偏差純隨機)', 'color:#38bdf8;font-weight:bold');
+      console.info('%c🎲 本局角色已透過歷史軟加權 + 密碼學硬體真隨機發放完畢 (5 好 3 壞、一人一角色)', 'color:#38bdf8;font-weight:bold');
 
       G.eggBlackHeibao = Math.random() < 0.10;
       G.eggWhiteBaihu = Math.random() < 0.10;
@@ -19923,7 +19941,8 @@ window.addMockPlayersAndStart = addMockPlayersAndStart;
       G.step = 'voting';
       saveState();
       renderAll();
-      speak("前往鑑寶");
+                const _beastsSpeech = getRoundBeastsSpeechString(G.rounds ? G.rounds[G.currentRoundIdx] : null);
+                speak(_beastsSpeech ? `前往鑑寶，${_beastsSpeech}` : '前往鑑寶');
       window.scrollTo({ top: 0, behavior: 'instant' });
     }
 
@@ -21289,7 +21308,7 @@ function cancelLocalVoteConfirm() {
        1. 拒絕採樣法 (Rejection Sampling)：徹底消除浮點數精度損失與取模偏差 (Zero Modulo Bias)
        2. 七輪雙向深度重混 (7-Pass Bidirectional Shuffle)：遵循賭場級洗牌定理，正向與反向交替對沖
        3. 雙向獨立隨機 (Double Randomization)：席次與角色獨立打亂雙向對齊，杜絕任何位置慣性
-       4. 無記憶純隨機 (Zero-Memory Metagame Free)：嚴禁任何場外排除法保底，保持推理解謎純粹性
+       4. 開局發角色已改為「歷史軟加權」(GudongRoleDealer.assignRoles)：只輕微降低連續壞人／連續同角色的機率，所有權重 > 0、不硬性排除；亂數仍全部來自本函式
        ============================================================ */
     function getSecureRandomInt(bound) {
       if (!Number.isFinite(bound) || bound <= 1) return 0;
@@ -21333,6 +21352,278 @@ function cancelLocalVoteConfirm() {
       return arr;
     }
     window.cryptoShuffle = cryptoShuffle;
+
+/* =====================================================================
+ * 古董局中局 — 開局發角色（歷史軟加權版）  assignRoles.js
+ *
+ * 純函式：不碰 DOM / Firebase / localStorage，瀏覽器與 Node 皆可載入。
+ * 貼進 index.html 時，整段原樣放在 getSecureRandomInt 之後即可
+ * （預設自動使用頁面上的 window.getSecureRandomInt 作為亂數來源）。
+ *
+ * 【做法】
+ *   令 W[p][r] = 玩家 p 拿到角色 r 的權重（只由 p 自己的歷史決定），
+ *   則整體指派 σ 的機率  P(σ) = Π_p W[p][σ(p)] / Z。
+ *   這是在「每個角色恰好一人」的限制下，相對純隨機（均勻排列）KL 散度最小、
+ *   且符合軟性偏好的分佈（最大熵 / 指數傾斜）。
+ *   用「子集合 DP」可以【精確】抽樣，不需拒絕採樣，也不是「多次抽樣取最小懲罰」的近似；
+ *   8 人只要 8×2^8 = 2048 次乘加。每個角色仍恰好一人一個，
+ *   所以 8 人必定 5 好 3 壞（7 人 4 好 3 壞）。所有權重 > 0，沒有任何硬性排除。
+ *   沒有歷史（第一局）時所有權重都是 1，等同純隨機。
+ *
+ * 【預設權重怎麼來的】（模擬 300,000 局 × 8 位固定玩家；node assignRoles.test.js 可重現同樣的趨勢）
+ *   「×0.5 / ×0.25 / ×0.3」是乘在『整體排列機率』上的乘數，不是最後的條件機率：
+ *   因為「5 好 3 壞、一人一角」的限制，被降權的人會把名額讓給別人，實際效果比數字更強。
+ *
+ *     權重（壞後壞 / 連兩壞 / 同角色）  ρ(lag-1)  P(連三壞)  P(同角色)  洩漏(bit)
+ *     純隨機          1   / 1    / 1       0.000     5.3%     12.5%     0.000
+ *     需求參考值      0.5 / 0.25 / 0.3    -0.289     0.9%      3.0%     0.064
+ *     預設            0.65/ 0.42 / 0.5    -0.203     1.8%      5.4%     0.031
+ *
+ *   目標值：Falk & Konold (1997, Psychological Review) 回顧文獻，人們認為「最像隨機」的
+ *   二元序列，交替機率 P(A) 約 0.6。對稱二元序列 ρ = 1 − 2·P(A) = −0.2。
+ *   本遊戲壞人只佔 3/8，純隨機的交替率本來就是 0.469，直接拿 0.6 比會高估，
+ *   所以改用同樣的 lag-1 自相關 ρ = −0.2 當目標（約等於交替率 0.56），
+ *   並令 evilAfterEvil2 = evilAfterEvil²（連續第二次再乘一次），解得 evilAfterEvil ≈ 0.65。
+ *   sameRole = 0.5 讓「連續拿到同角色」降到約一半。
+ *   洩漏(bit)＝「上一局陣營」對「這局陣營」的互資訊：權重越強，記得上一局身分的玩家
+ *   越能拿來場外推理，所以停在文獻範圍（P(A) 0.57~0.8）的保守端。
+ *   想改回需求參考值：
+ *     assignRoles(players, history, { weights: { evilAfterEvil: .5, evilAfterEvil2: .25, sameRole: .3 } })
+ * ===================================================================== */
+(function (global, factory) {
+  var api = factory();
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else global.GudongRoleDealer = api;
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  'use strict';
+
+  /* ------------------------------ 常數 ------------------------------ */
+
+  // 與 startGame 原本的 roleList 順序一致；滿 8 人才加入姬雲浮
+  function rolesForCount(n) {
+    var list = ['許願', '方震', '黃煙煙', '木戶加奈', '老朝奉', '藥不然', '鄭國渠'];
+    if (n >= 8) list.push('姬雲浮');
+    return list;
+  }
+
+  var EVIL_ROLES = ['老朝奉', '藥不然', '鄭國渠']; // 正式整合時改傳 options.isEvil = r => !GameRules.isGoodCamp(r)
+  function defaultIsEvil(role) { return EVIL_ROLES.indexOf(role) !== -1; }
+
+  // 權重皆為「乘數」，範圍 (0, 1]，1 = 不調整；全部 > 0，所以只是軟性偏好，沒有任何硬性排除
+  var DEFAULT_WEIGHTS = Object.freeze({
+    evilAfterEvil: 0.65,   // 上一局是壞人 → 本局任一壞人角色
+    evilAfterEvil2: 0.42,  // 連續兩局（含以上）壞人 → 本局任一壞人角色（取代上一項，不疊乘）
+    sameRole: 0.5          // 與上一局相同的角色（可與上面疊乘）
+  });
+  var MIN_WEIGHT = 1e-6;    // 權重下限：就算被設成 0 也只會變成「極不可能」，不會硬性排除
+  var HISTORY_KEEP = 6;     // roleHistory 每人最多保留幾局（演算法只用到最近 2 局）
+  var TWO26 = 67108864;     // 2^26
+  var TWO52 = 4503599627370496;
+
+  // 歷史裡 camp 欄位可能的寫法；認不得的就改用角色判斷
+  var EVIL_CAMPS = ['evil', 'bad', '壞人', '坏人', '壞', '邪惡'];
+  var GOOD_CAMPS = ['good', '好人', '好', '善良'];
+  function campToEvil(camp) {
+    if (typeof camp !== 'string') return null;
+    var c = camp.trim().toLowerCase();
+    if (EVIL_CAMPS.indexOf(c) !== -1) return true;
+    if (GOOD_CAMPS.indexOf(c) !== -1) return false;
+    return null;
+  }
+
+  /* --------------------------- 亂數來源 ---------------------------- */
+
+  function defaultRandInt() {
+    if (typeof globalThis !== 'undefined' && typeof globalThis.getSecureRandomInt === 'function') {
+      return globalThis.getSecureRandomInt;
+    }
+    // Node / 測試環境：拒絕採樣版 CSPRNG，行為與 index.html 的 getSecureRandomInt 相同
+    var nodeCrypto = null;
+    try { nodeCrypto = require('crypto'); } catch (e) { /* browser */ }
+    return function (bound) {
+      if (!Number.isFinite(bound) || bound <= 1) return 0;
+      var maxU32 = 0xFFFFFFFF, limit = maxU32 - (maxU32 % bound), buf = new Uint32Array(1);
+      for (;;) {
+        if (nodeCrypto) { buf[0] = nodeCrypto.randomBytes(4).readUInt32LE(0); }
+        else if (globalThis.crypto && globalThis.crypto.getRandomValues) { globalThis.crypto.getRandomValues(buf); }
+        else { buf[0] = Math.floor(Math.random() * (maxU32 + 1)); }
+        if (buf[0] < limit) return buf[0] % bound;
+      }
+    };
+  }
+
+  // 以兩次整數抽樣組成 52-bit 均勻小數 [0,1)，來源仍是 getSecureRandomInt
+  function secureUniform(randInt) {
+    return (randInt(TWO26) * TWO26 + randInt(TWO26)) / TWO52;
+  }
+
+  /* --------------------------- 權重矩陣 ---------------------------- */
+
+  function normalizeHistoryEntry(e) {
+    if (!e) return null;
+    if (typeof e === 'string') return { role: e, camp: null };
+    if (typeof e !== 'object') return null;
+    return { role: e.role, camp: e.camp || null };
+  }
+
+  // 玩家目前的「連續壞人局數」（0 / 1 / 2，封頂 2）與上一局角色。
+  // 歷史資料壞掉（不是陣列、含 null）時一律當作沒有歷史，不丟錯。
+  function summarizeHistory(entries, isEvil) {
+    var list = (Array.isArray(entries) ? entries : []).map(normalizeHistoryEntry).filter(Boolean);
+    var last = list.length ? list[list.length - 1] : null;
+    var streak = 0;
+    for (var i = list.length - 1; i >= 0 && streak < 2; i--) {
+      var evil = campToEvil(list[i].camp);
+      if (evil === null) evil = isEvil(list[i].role);
+      if (!evil) break;
+      streak++;
+    }
+    return { lastRole: last && last.role ? last.role : null, evilStreak: streak };
+  }
+
+  function buildWeightMatrix(ids, roles, history, weights, isEvil) {
+    var n = ids.length, m = roles.length, W = new Float64Array(n * m);
+    for (var p = 0; p < n; p++) {
+      var s = summarizeHistory(history && history[ids[p]], isEvil);
+      var evilMul = s.evilStreak >= 2 ? weights.evilAfterEvil2 : (s.evilStreak === 1 ? weights.evilAfterEvil : 1);
+      for (var r = 0; r < m; r++) {
+        var w = 1;
+        if (isEvil(roles[r])) w *= evilMul;
+        if (s.lastRole !== null && roles[r] === s.lastRole) w *= weights.sameRole;
+        W[p * m + r] = w;
+      }
+    }
+    return W;
+  }
+
+  /* ------------------ 子集合 DP：精確加權指派抽樣 ------------------ */
+
+  var POPCOUNT = (function () {
+    var t = new Uint8Array(1 << 10);
+    for (var i = 1; i < t.length; i++) t[i] = t[i >> 1] + (i & 1);
+    return t;
+  })();
+
+  // 回傳 chosen[p] = 玩家 p 的角色索引；機率 ∝ Π W[p][chosen[p]]（單射，roles 可多於玩家）
+  function sampleAssignment(W, nPlayers, nRoles, uniform) {
+    if (nRoles > 10) throw new Error('assignRoles: roles 超過 10 個，請改用其他演算法');
+    var size = 1 << nRoles, Z = new Float64Array(size), used, p, r;
+    for (used = size - 1; used >= 0; used--) {
+      p = POPCOUNT[used];
+      if (p > nPlayers) { Z[used] = 0; continue; }
+      if (p === nPlayers) { Z[used] = 1; continue; }
+      var sum = 0;
+      for (r = 0; r < nRoles; r++) if (!(used & (1 << r))) sum += W[p * nRoles + r] * Z[used | (1 << r)];
+      Z[used] = sum;
+    }
+    var chosen = new Array(nPlayers);
+    used = 0;
+    for (p = 0; p < nPlayers; p++) {
+      var u = uniform() * Z[used], acc = 0, pick = -1, lastValid = -1;
+      for (r = 0; r < nRoles; r++) {
+        if (used & (1 << r)) continue;
+        var wgt = W[p * nRoles + r] * Z[used | (1 << r)];
+        if (wgt <= 0) continue;
+        lastValid = r;
+        acc += wgt;
+        if (u < acc) { pick = r; break; }
+      }
+      if (pick < 0) pick = lastValid; // 浮點誤差保險
+      chosen[p] = pick;
+      used |= 1 << pick;
+    }
+    return chosen;
+  }
+
+  /* ------------------------------ 對外 API ------------------------------ */
+
+  function resolveWeights(custom) {
+    var w = Object.assign({}, DEFAULT_WEIGHTS, custom || {});
+    ['evilAfterEvil', 'evilAfterEvil2', 'sameRole'].forEach(function (k) {
+      var v = Number(w[k]);
+      w[k] = isFinite(v) ? Math.min(1, Math.max(MIN_WEIGHT, v)) : DEFAULT_WEIGHTS[k];
+    });
+    return w;
+  }
+
+  /**
+   * assignRoles(players, history, options)
+   *   players : 玩家物件陣列（需有 id）或 id 陣列
+   *   history : { [playerId]: [{role, camp}, ...] }  最舊在前、最新在後；可為 null/{}（第一局）
+   *   options : { weights, randInt, roles, isEvil }
+   * 回傳 { [playerId]: role }
+   */
+  function assignRoles(players, history, options) {
+    options = options || {};
+    var ids = players.map(function (p) { return (p !== null && typeof p === 'object') ? p.id : p; });
+    var seen = Object.create(null);
+    ids.forEach(function (id) {
+      var k = String(id);
+      if (seen[k]) throw new Error('assignRoles: 玩家 id 重複：' + k);
+      seen[k] = true;
+    });
+    var roles = options.roles || rolesForCount(ids.length);
+    if (roles.length < ids.length) throw new Error('assignRoles: 角色數少於玩家數');
+    var isEvil = options.isEvil || defaultIsEvil;
+    var weights = resolveWeights(options.weights);
+    var randInt = options.randInt || defaultRandInt();
+
+    var W = buildWeightMatrix(ids, roles, history, weights, isEvil);
+    var chosen = sampleAssignment(W, ids.length, roles.length, function () { return secureUniform(randInt); });
+    var out = {};
+    for (var p = 0; p < ids.length; p++) out[ids[p]] = roles[chosen[p]];
+    return out;
+  }
+
+  /** 把本局結果寫進歷史（回傳新物件，不改動輸入）。只應由「開局交易」呼叫。 */
+  function appendRoleHistory(history, assignment, isEvil, keep) {
+    isEvil = isEvil || defaultIsEvil;
+    keep = keep || HISTORY_KEEP;
+    var next = {}, id;
+    for (id in (history || {})) next[id] = Array.isArray(history[id]) ? history[id].slice() : [];
+    for (id in assignment) {
+      var role = assignment[id];
+      var arr = (next[id] || []).concat([{ role: role, camp: isEvil(role) ? 'evil' : 'good' }]);
+      next[id] = arr.slice(-keep);
+    }
+    return next;
+  }
+
+  return {
+    assignRoles: assignRoles,
+    appendRoleHistory: appendRoleHistory,
+    rolesForCount: rolesForCount,
+    summarizeHistory: summarizeHistory,
+    campToEvil: campToEvil,
+    buildWeightMatrix: buildWeightMatrix,
+    sampleAssignment: sampleAssignment,
+    secureUniform: secureUniform,
+    defaultRandInt: defaultRandInt,
+    DEFAULT_WEIGHTS: DEFAULT_WEIGHTS,
+    EVIL_ROLES: EVIL_ROLES,
+    HISTORY_KEEP: HISTORY_KEEP
+  };
+});
+
+/* ===== 開局發角色：index.html 膠水層（唯一入口 dealRolesWithHistory） ===== */
+function gudongIsEvilRole(role) {
+  return (typeof GameRules !== 'undefined' && GameRules.isGoodCamp)
+    ? !GameRules.isGoodCamp(role)
+    : GudongRoleDealer.EVIL_ROLES.indexOf(role) !== -1;
+}
+// players 需有 id；history 可為空（第一局＝純隨機）。任何錯誤都退回密碼學純隨機，絕不卡住開局。
+function dealRolesWithHistory(players, history, roles) {
+  try {
+    return GudongRoleDealer.assignRoles(players, history || {}, { roles: roles, isEvil: gudongIsEvilRole });
+  } catch (err) {
+    console.warn('[assignRoles] 歷史加權發牌失敗，退回純隨機：', err);
+    const pool = cryptoShuffle(roles.slice(), 7), out = {};
+    players.forEach((p, i) => { out[p.id] = pool[i]; });
+    return out;
+  }
+}
+window.gudongIsEvilRole = gudongIsEvilRole;
+window.dealRolesWithHistory = dealRolesWithHistory;
     /* ============================================================
        嚴格兩真兩假獸首生成守衛 (Strict 2 Real & 2 Fake Beasts Generator)
        - 100% 絕對保證每回合 4 件獸首中「恰好 2 件真品、2 件贗品」
