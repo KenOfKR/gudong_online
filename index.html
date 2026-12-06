@@ -10095,7 +10095,7 @@ function handleOnlineRoomUpdate(room) {
  const isLeader = !window.isOnlineSpectator && isCurrentDynamicLeader(room);  
  // 一般開局由 startLobbyCountdown 倒數結束後發起，不可在倒數中途搶先發牌。
  // 倒數正常應在 3 秒結束；保留 6 秒救援窗口，避免看門狗搶先發牌。
- if (!window.isOnlineSpectator && allReadyElapsed >= 6000 && !window._hasTriggeredAutoHealing) {
+ if (isLeader && allReadyElapsed >= 6000 && !window._hasTriggeredAutoHealing) {
    window._hasTriggeredAutoHealing = true;
    console.warn('⚡ [看門狗自癒] 倒數後仍未開局，觸發 6 秒救援開局！');
    executeOnlineStartDeal(onlineRoomData || room, true);
@@ -10118,7 +10118,8 @@ function handleOnlineRoomUpdate(room) {
      }
      const elapsed = Date.now() - (window._lobbyAllReadyStartTime || Date.now());
      const amLeader = !window.isOnlineSpectator && isCurrentDynamicLeader(onlineRoomData);
-     if (!window._isDealingRoles) {
+     if (amLeader && !window._isDealingRoles && !window._startDealInFlight &&
+         window._startDealFailedRoomKey !== String(ONLINE_ROOM_DOC || '')) {
        if (elapsed >= 6500) {
          clearInterval(window._lobbyWatchdogTimer);
          window._lobbyWatchdogTimer = null;
@@ -10130,7 +10131,7 @@ function handleOnlineRoomUpdate(room) {
  }
   
  // 3. 超過 4.0 秒按鈕緊急旁路 (Emergency Bypass)  
- if (allReadyElapsed >= 8000) {  
+ if (isLeader && allReadyElapsed >= 8000) {
  const startBtn = document.getElementById('btnOnlReadyStart');  
  if (startBtn) {  
  startBtn.disabled = false;  
@@ -10197,7 +10198,10 @@ onlineRoomData = room;
  const previousGameStart = window._lastSeenOnlineGameStart || null;
  const enteredWaitingNow = room.status === 'waiting' && previousRoomStatus !== 'waiting';
  const observedNewGame = !!(room.startTimestamp && previousGameStart && previousGameStart !== room.startTimestamp);
- if (enteredWaitingNow || observedNewGame) resetAllOnlineClientState();
+ if (enteredWaitingNow || observedNewGame) {
+   window._startDealFailedRoomKey = null;
+   resetAllOnlineClientState();
+ }
  if (room.startTimestamp) window._lastSeenOnlineGameStart = room.startTimestamp;
  else if (room.status === 'waiting') window._lastSeenOnlineGameStart = null;  
  // 偵測輪次推進時重置本地查驗與投票狀態  
@@ -11108,9 +11112,22 @@ async function kickOnlinePlayer(targetId, event) {
  // 2. 【Firebase 樂觀鎖防衝突開局事務】(Optimistic Lock via Transaction)  
  // 支援 isForceRecovery (看門狗超時強制自癒 / 緊急旁路按鈕救援)  
  // =========================================================================  
- async function executeOnlineStartDeal(room, isForceRecovery = false) {  
- if (!onlineRoomData || !myOnlinePlayerId || !isFirebaseReady || !db) return;  
- const now = Date.now();  
+ async function executeOnlineStartDeal(room, isForceRecovery = false) {
+ if (!onlineRoomData || !myOnlinePlayerId || !isFirebaseReady || !db) return;
+ const activeStartRoom = room || onlineRoomData;
+ const startRoomKey = String(ONLINE_ROOM_DOC || '');
+ // Force recovery may bypass a stale UI lock, never the elected coordinator check.
+ if (!activeStartRoom || activeStartRoom.status !== 'waiting' ||
+     window.isOnlineSpectator || !isCurrentDynamicLeader(activeStartRoom)) return;
+ if (window._startDealInFlight) return;
+ if (window._startDealFailedRoomKey === startRoomKey) {
+   console.warn('[開局保護] 本房間本次開局交易已失敗；自動看門狗不得重新抽角。請由協調者明確重試。');
+   return;
+ }
+ const startPlayers = Array.isArray(activeStartRoom.players) ? activeStartRoom.players : [];
+ if (startPlayers.length !== 8 || startPlayers.filter(p => p && p.readyToStart).length !== 8) return;
+ window._startDealInFlight = true;
+ const now = Date.now();
  window._isDealingRoles = true;  
  window._dealingRolesStartTime = now;  
   
@@ -11349,14 +11366,25 @@ async function kickOnlinePlayer(targetId, event) {
  waitingSince: null  
  });  
  });  
- } catch(e) {  
+ } catch(e) {
  console.error('開局交易失敗:', e);
- showToast('開局失敗：' + (e && e.message ? e.message : '請檢查房間人數、網路與 Firebase 權限'), 'warning', 5000);
+ // Fail closed: automatic watchdogs must not redraw a different role set after a denied commit.
+ window._startDealFailedRoomKey = startRoomKey;
+ showToast('開局交易失敗，已停止自動重抽角色：' + (e && e.message ? e.message : '請檢查房間授權與 Firebase 權限'), 'warning', 7000);
  const retryBtn = document.getElementById('btnOnlReadyStart');
- if (retryBtn) { retryBtn.disabled = false; retryBtn.onclick = toggleMyReadyStart; retryBtn.innerText = '重新嘗試開始'; }
- } finally {  
- // 發牌交易完成或失敗時，立即解鎖，防範卡死  
- window._isDealingRoles = false;  
+ if (retryBtn && isCurrentDynamicLeader(onlineRoomData)) {
+   retryBtn.disabled = false;
+   retryBtn.innerText = '由房主手動重試開局';
+   retryBtn.onclick = () => {
+     if (!isCurrentDynamicLeader(onlineRoomData)) return;
+     window._startDealFailedRoomKey = null;
+     executeOnlineStartDeal(onlineRoomData, false);
+   };
+ }
+ } finally {
+ // Release the in-tab mutex; keep the failure latch until explicit retry or a new lobby lifecycle.
+ window._startDealInFlight = false;
+ window._isDealingRoles = false;
  }  
  }  
  window.executeOnlineStartDeal = executeOnlineStartDeal;  
