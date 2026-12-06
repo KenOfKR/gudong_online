@@ -10814,10 +10814,18 @@ async function kickOnlinePlayer(targetId, event) {
  } else {  
  startBtn.disabled = false; // 永不鎖定，點擊即時反應  
   
- if (isAllReady) {  
- startBtn.className = "w-full py-4 bg-gradient-to-r from-amber-600 to-amber-500 hover:from-amber-500 text-neutral-950 font-black text-lg rounded-xl shadow-xl transition active:scale-[0.99] cursor-pointer animate-pulse";  
- startBtn.innerHTML = "⏳ 全員已就緒・倒數結束後開局";  
- startBtn.onclick = () => { startLobbyCountdown(onlineRoomData || room); };  
+ if (isAllReady && window._startDealFailedRoomKey === String(ONLINE_ROOM_DOC || '') && isCurrentDynamicLeader(room)) {
+ startBtn.className = "w-full py-4 bg-rose-700 hover:bg-rose-600 text-white font-black text-lg rounded-xl shadow-xl transition cursor-pointer";
+ startBtn.innerHTML = "⚠️ 開局失敗・房主手動重試";
+ startBtn.onclick = () => {
+   if (!isCurrentDynamicLeader(onlineRoomData || room)) return;
+   window._startDealFailedRoomKey = null;
+   executeOnlineStartDeal(onlineRoomData || room, false);
+ };
+ } else if (isAllReady) {
+ startBtn.className = "w-full py-4 bg-gradient-to-r from-amber-600 to-amber-500 hover:from-amber-500 text-neutral-950 font-black text-lg rounded-xl shadow-xl transition active:scale-[0.99] cursor-pointer animate-pulse";
+ startBtn.innerHTML = "⏳ 全員已就緒・倒數結束後開局";
+ startBtn.onclick = () => { startLobbyCountdown(onlineRoomData || room); };
  } else if (isMyReady) {  
  startBtn.className = "w-full py-4 bg-emerald-600 hover:bg-emerald-500 text-neutral-950 font-black text-lg rounded-xl shadow-xl transition active:scale-[0.99] cursor-pointer";  
  startBtn.innerHTML = `✓ 您已就緒・等待其他玩家 (${readyCount}/8)`;  
