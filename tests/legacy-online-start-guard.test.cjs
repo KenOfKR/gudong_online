@@ -18,7 +18,7 @@ function between(start, end) {
 test('role deal is restricted to the elected leader and a complete ready room', () => {
   const deal = between(
     'async function executeOnlineStartDeal(room, isForceRecovery = false)',
-    'function startLobbyCountdown'
+    'function startLobbyCountdown('
   );
   assert.match(deal, /window\.isOnlineSpectator\s*\|\|\s*!isCurrentDynamicLeader\(activeStartRoom\)/);
   assert.match(deal, /if \(window\._startDealInFlight\) return/);
@@ -29,7 +29,7 @@ test('role deal is restricted to the elected leader and a complete ready room', 
 test('a failed role-deal commit blocks automatic re-deals until explicit retry', () => {
   const deal = between(
     'async function executeOnlineStartDeal(room, isForceRecovery = false)',
-    'function startLobbyCountdown'
+    'function startLobbyCountdown('
   );
   assert.match(deal, /window\._startDealFailedRoomKey = startRoomKey/);
   assert.match(deal, /window\._startDealFailedRoomKey === startRoomKey/);
